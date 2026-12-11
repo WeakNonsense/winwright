@@ -1,0 +1,187 @@
+name: Upstream Sync
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Target base image tag (e.g. 6.07 or v6.07). Leave empty for latest release.'
+        required: false
+        type: string
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  UPSTREAM_REPO: dockur/windows
+  UPSTREAM_IMAGE: ghcr.io/dockur/windows
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          token: ${{ secrets.SYNC_PR_TOKEN || github.token }}
+          fetch-depth: 0
+
+      - name: Resolve base image version
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          current="$(awk -F= '/^ARG UPSTREAM_VERSION=/{print $2; exit}' Dockerfile)"
+          if [[ -z "$current" ]]; then
+            echo "::error::Could not read UPSTREAM_VERSION from Dockerfile"
+            exit 1
+          fi
+
+          if [[ -n "$INPUT_VERSION" ]]; then
+            target="${INPUT_VERSION#v}"
+          else
+            latest_tag="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')"
+            target="${latest_tag#v}"
+          fi
+
+          if [[ ! "$target" =~ ^[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "::error::Invalid target base image version: '$target'"
+            exit 1
+          fi
+
+          changed="false"
+          if [[ "$target" == "$current" ]]; then
+            echo "Already on base image version ${current}." >> "${GITHUB_STEP_SUMMARY}"
+          elif [[ -n "$INPUT_VERSION" ]]; then
+            changed="true"
+          else
+            highest="$(printf '%s\n%s\n' "$current" "$target" | sort -V | tail -n 1)"
+            if [[ "$highest" == "$target" ]]; then
+              changed="true"
+            else
+              echo "Skipping: latest release (${target}) is not newer than current (${current})." >> "${GITHUB_STEP_SUMMARY}"
+            fi
+          fi
+
+          {
+            echo "current=${current}"
+            echo "target=${target}"
+            echo "changed=${changed}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        if: steps.resolve.outputs.changed == 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Verify base image manifest
+        if: steps.resolve.outputs.changed == 'true'
+        env:
+          TARGET_VERSION: ${{ steps.resolve.outputs.target }}
+        run: |
+          manifest_json="$(docker buildx imagetools inspect --raw "${UPSTREAM_IMAGE}:${TARGET_VERSION}")"
+          if jq -e 'has("manifests")' <<< "$manifest_json" >/dev/null; then
+            if ! jq -e '.manifests | any(.platform.os == "linux" and .platform.architecture == "amd64")' <<< "$manifest_json" >/dev/null; then
+              echo "::error::${UPSTREAM_IMAGE}:${TARGET_VERSION} does not publish a linux/amd64 manifest"
+              exit 1
+            fi
+          else
+            image_json="$(docker buildx imagetools inspect --format '{{json .Image}}' "${UPSTREAM_IMAGE}:${TARGET_VERSION}")"
+            if ! jq -e '.os == "linux" and .architecture == "amd64"' <<< "$image_json" >/dev/null; then
+              echo "::error::${UPSTREAM_IMAGE}:${TARGET_VERSION} is not a linux/amd64 image"
+              exit 1
+            fi
+          fi
+
+      - name: Update Dockerfile and verify build
+        if: steps.resolve.outputs.changed == 'true'
+        env:
+          TARGET_VERSION: ${{ steps.resolve.outputs.target }}
+        run: |
+          sed -i -E "s|^ARG UPSTREAM_VERSION=.*|ARG UPSTREAM_VERSION=${TARGET_VERSION}|" Dockerfile
+          if git diff --quiet Dockerfile; then
+            echo "::error::Failed to update UPSTREAM_VERSION in Dockerfile"
+            exit 1
+          fi
+
+          shopt -s nullglob
+          files=(scripts/*.sh)
+          if (( ${#files[@]} > 0 )); then
+            shellcheck "${files[@]}"
+          fi
+
+          docker buildx build --platform linux/amd64 .
+
+      - name: Open or update pull request
+        if: steps.resolve.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PR_TOKEN || github.token }}
+          CURRENT_VERSION: ${{ steps.resolve.outputs.current }}
+          TARGET_VERSION: ${{ steps.resolve.outputs.target }}
+        run: |
+          branch="chore/upstream-${TARGET_VERSION}"
+          git fetch origin "refs/heads/${branch}:refs/remotes/origin/${branch}" 2>/dev/null || true
+          existing_pr="$(gh pr list --head "${branch}" --state open --json number --jq '.[0].number // empty')"
+
+          if [[ -n "$existing_pr" ]] && git show-ref --verify --quiet "refs/remotes/origin/${branch}"; then
+            if git diff --quiet "origin/${branch}" -- Dockerfile \
+              && git merge-base --is-ancestor origin/main "origin/${branch}"; then
+              echo "Pull request #${existing_pr} for base image ${TARGET_VERSION} is already up to date." >> "${GITHUB_STEP_SUMMARY}"
+              exit 0
+            fi
+
+            merge_base="$(git merge-base origin/main "origin/${branch}")"
+            commit_count="$(git rev-list --count "${merge_base}..origin/${branch}")"
+            non_bot_commits="$(git log --format='%an' "${merge_base}..origin/${branch}" | grep -vx 'github-actions\[bot\]' || true)"
+            non_dockerfile_changes="$(git diff --name-only "${merge_base}..origin/${branch}" | grep -vx 'Dockerfile' || true)"
+
+            if [[ "$commit_count" -ne 1 ]] || [[ -n "$non_bot_commits" ]] || [[ -n "$non_dockerfile_changes" ]]; then
+              echo "Pull request #${existing_pr} (${branch}) contains manual changes; skipping force-push." >> "${GITHUB_STEP_SUMMARY}"
+              exit 0
+            fi
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${branch}"
+          git add Dockerfile
+          git commit -m "chore: bump base image to ${TARGET_VERSION}"
+          git push --force-with-lease origin "HEAD:${branch}"
+
+          if [[ -n "$existing_pr" ]]; then
+            echo "Updated pull request #${existing_pr} for base image ${TARGET_VERSION}." >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          body="$(cat <<EOF
+          Updates \`UPSTREAM_VERSION\` in \`Dockerfile\` from \`${CURRENT_VERSION}\` to \`${TARGET_VERSION}\`.
+
+          - Release notes: https://github.com/${UPSTREAM_REPO}/releases/tag/v${TARGET_VERSION}
+          - Diff: https://github.com/${UPSTREAM_REPO}/compare/v${CURRENT_VERSION}...v${TARGET_VERSION}
+
+          ### Verification
+          - Verified \`${UPSTREAM_IMAGE}:${TARGET_VERSION}\` publishes a \`linux/amd64\` image.
+          - Ran \`shellcheck\` and \`docker buildx build --platform linux/amd64 .\` in the sync workflow.
+
+          ### Release after merge
+          \`\`\`bash
+          git checkout main && git pull
+          git tag v${TARGET_VERSION}-1
+          git push origin v${TARGET_VERSION}-1
+          \`\`\`
+          EOF
+          )"
+
+          pr_url="$(gh pr create \
+            --base main \
+            --head "${branch}" \
+            --title "chore: bump base image to ${TARGET_VERSION}" \
+            --body "${body}")"
+          echo "Opened pull request: ${pr_url}" >> "${GITHUB_STEP_SUMMARY}"

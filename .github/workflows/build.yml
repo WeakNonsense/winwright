@@ -1,0 +1,167 @@
+name: Build
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      push:
+        description: 'Push image to GHCR (allowed on main or release tags)'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('build-pr-{0}', github.ref) || 'build-publish' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Run shellcheck
+        run: |
+          shopt -s nullglob
+          files=(scripts/*.sh)
+          if (( ${#files[@]} > 0 )); then
+            shellcheck "${files[@]}"
+          fi
+
+      - name: Validate version, release tag, and push target
+        env:
+          INPUT_PUSH: ${{ inputs.push }}
+        run: |
+          upstream_version="$(awk -F= '/^ARG UPSTREAM_VERSION=/{print $2; exit}' Dockerfile)"
+          if [[ ! "$upstream_version" =~ ^[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "::error::Invalid or missing UPSTREAM_VERSION in Dockerfile: '$upstream_version'"
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+            prefix="v${upstream_version}-"
+            if [[ "$tag" != "${prefix}"* ]] || [[ ! "${tag#"${prefix}"}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::Tag '${tag}' must match '${prefix}<revision>' (for example, '${prefix}1')"
+              exit 1
+            fi
+          fi
+
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_PUSH}" == "true" ]]; then
+            if [[ "${GITHUB_REF}" != "refs/heads/main" && "${GITHUB_REF_TYPE}" != "tag" ]]; then
+              echo "::error::Manual push is only allowed from main or a release tag (current ref: ${GITHUB_REF})"
+              exit 1
+            fi
+          fi
+
+  build:
+    needs: lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve build metadata
+        id: version
+        env:
+          INPUT_PUSH: ${{ inputs.push }}
+        run: |
+          upstream_version="$(awk -F= '/^ARG UPSTREAM_VERSION=/{print $2; exit}' Dockerfile)"
+          is_tag="false"
+          is_latest="false"
+          is_latest_series="false"
+          release=""
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            is_tag="true"
+            release="${GITHUB_REF_NAME#v}"
+
+            git fetch --tags --force
+            all_release_tags="$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*-[1-9][0-9]*$' || true)"
+            latest_tag="$(printf '%s\n' "$all_release_tags" | sort -V | tail -n 1)"
+
+            series_tags="$(git tag -l "v${upstream_version}-*" | awk -v prefix="v${upstream_version}-" '
+              index($0, prefix) == 1 {
+                rest = substr($0, length(prefix) + 1)
+                if (rest ~ /^[1-9][0-9]*$/) print
+              }
+            ')"
+            latest_series_tag="$(printf '%s\n' "$series_tags" | sort -V | tail -n 1)"
+
+            if [[ "${GITHUB_REF_NAME}" == "${latest_tag}" ]]; then
+              is_latest="true"
+            fi
+            if [[ "${GITHUB_REF_NAME}" == "${latest_series_tag}" ]]; then
+              is_latest_series="true"
+            fi
+          fi
+
+          should_push="false"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            should_push="true"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_PUSH}" == "true" ]]; then
+            should_push="true"
+          fi
+
+          {
+            echo "upstream=${upstream_version}"
+            echo "is_tag=${is_tag}"
+            echo "is_latest=${is_latest}"
+            echo "is_latest_series=${is_latest_series}"
+            echo "release=${release}"
+            echo "push=${should_push}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        if: steps.version.outputs.push == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=${{ steps.version.outputs.release }},enable=${{ steps.version.outputs.is_tag == 'true' }}
+            type=raw,value=${{ steps.version.outputs.upstream }},enable=${{ steps.version.outputs.is_latest_series == 'true' }}
+            type=raw,value=latest,enable=${{ steps.version.outputs.is_latest == 'true' }}
+            type=ref,event=branch,enable=${{ github.ref == 'refs/heads/main' }}
+            type=sha,prefix=sha-
+          labels: |
+            org.opencontainers.image.title=winwright
+            org.opencontainers.image.description=Containerized Windows runtime for automated workloads
+            org.opencontainers.image.base.name=ghcr.io/dockur/windows:${{ steps.version.outputs.upstream }}
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: ${{ steps.version.outputs.push == 'true' }}
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
