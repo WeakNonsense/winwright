@@ -18,7 +18,7 @@ See [Release & Base Image Sync](docs/en/release.md) for image tag conventions, r
 
 - `Dockerfile`: Container image definition.
 - `scripts/entrypoint.sh`: Container entrypoint wrapper.
-- `.github/workflows/build.yml`: Lint, release tag validation, and GHCR image build/publish.
+- `.github/workflows/build.yml`: Lint, SemVer tag validation, GHCR image build/publish, and automated GitHub Releases.
 - `.github/workflows/upstream-sync.yml`: Automated and manual base image version tracking.
 - `docs/`: Documentation (`docs/en/`, `docs/zh/`).
 

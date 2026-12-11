@@ -39,11 +39,17 @@ jobs:
             shellcheck "${files[@]}"
           fi
 
-      - name: Validate version, release tag, and push target
+      - name: Validate base image args, release tag, and push target
         env:
           INPUT_PUSH: ${{ inputs.push }}
         run: |
+          upstream_image="$(awk -F= '/^ARG UPSTREAM_IMAGE=/{print $2; exit}' Dockerfile)"
           upstream_version="$(awk -F= '/^ARG UPSTREAM_VERSION=/{print $2; exit}' Dockerfile)"
+
+          if [[ -z "$upstream_image" ]]; then
+            echo "::error::Missing UPSTREAM_IMAGE in Dockerfile"
+            exit 1
+          fi
           if [[ ! "$upstream_version" =~ ^[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
             echo "::error::Invalid or missing UPSTREAM_VERSION in Dockerfile: '$upstream_version'"
             exit 1
@@ -51,9 +57,9 @@ jobs:
 
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             tag="${GITHUB_REF_NAME}"
-            prefix="v${upstream_version}-"
-            if [[ "$tag" != "${prefix}"* ]] || [[ ! "${tag#"${prefix}"}" =~ ^[1-9][0-9]*$ ]]; then
-              echo "::error::Tag '${tag}' must match '${prefix}<revision>' (for example, '${prefix}1')"
+            semver_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
+            if [[ ! "$tag" =~ $semver_re ]]; then
+              echo "::error::Tag '${tag}' must be a SemVer tag (for example, 'v0.0.1' or 'v0.1.0-rc.1')"
               exit 1
             fi
           fi
@@ -71,6 +77,14 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      release: ${{ steps.version.outputs.release }}
+      is_latest: ${{ steps.version.outputs.is_latest }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+      upstream_image: ${{ steps.version.outputs.upstream_image }}
+      upstream_version: ${{ steps.version.outputs.upstream_version }}
+      base_digest: ${{ steps.base.outputs.digest }}
+      image_digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -82,33 +96,26 @@ jobs:
         env:
           INPUT_PUSH: ${{ inputs.push }}
         run: |
+          upstream_image="$(awk -F= '/^ARG UPSTREAM_IMAGE=/{print $2; exit}' Dockerfile)"
           upstream_version="$(awk -F= '/^ARG UPSTREAM_VERSION=/{print $2; exit}' Dockerfile)"
           is_tag="false"
+          is_prerelease="false"
           is_latest="false"
-          is_latest_series="false"
           release=""
 
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             is_tag="true"
             release="${GITHUB_REF_NAME#v}"
 
-            git fetch --tags --force
-            all_release_tags="$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*-[1-9][0-9]*$' || true)"
-            latest_tag="$(printf '%s\n' "$all_release_tags" | sort -V | tail -n 1)"
-
-            series_tags="$(git tag -l "v${upstream_version}-*" | awk -v prefix="v${upstream_version}-" '
-              index($0, prefix) == 1 {
-                rest = substr($0, length(prefix) + 1)
-                if (rest ~ /^[1-9][0-9]*$/) print
-              }
-            ')"
-            latest_series_tag="$(printf '%s\n' "$series_tags" | sort -V | tail -n 1)"
-
-            if [[ "${GITHUB_REF_NAME}" == "${latest_tag}" ]]; then
-              is_latest="true"
-            fi
-            if [[ "${GITHUB_REF_NAME}" == "${latest_series_tag}" ]]; then
-              is_latest_series="true"
+            if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+              is_prerelease="true"
+            else
+              git fetch --tags --force
+              stable_tags="$(git tag -l 'v*' | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || true)"
+              latest_tag="$(printf '%s\n' "$stable_tags" | sort -V | tail -n 1)"
+              if [[ "${GITHUB_REF_NAME}" == "${latest_tag}" ]]; then
+                is_latest="true"
+              fi
             fi
           fi
 
@@ -120,16 +127,42 @@ jobs:
           fi
 
           {
-            echo "upstream=${upstream_version}"
+            echo "upstream_image=${upstream_image}"
+            echo "upstream_version=${upstream_version}"
             echo "is_tag=${is_tag}"
+            echo "is_prerelease=${is_prerelease}"
             echo "is_latest=${is_latest}"
-            echo "is_latest_series=${is_latest_series}"
             echo "release=${release}"
             echo "push=${should_push}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+
+      - name: Resolve base image digest
+        id: base
+        env:
+          UPSTREAM_IMAGE: ${{ steps.version.outputs.upstream_image }}
+          UPSTREAM_VERSION: ${{ steps.version.outputs.upstream_version }}
+        run: |
+          base_ref="${UPSTREAM_IMAGE}:${UPSTREAM_VERSION}"
+          base_digest=""
+          manifest_json="$(docker buildx imagetools inspect --raw "${base_ref}")"
+          if jq -e 'has("manifests")' <<< "$manifest_json" >/dev/null; then
+            base_digest="$(jq -r '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest][0] // empty' <<< "$manifest_json")"
+          else
+            image_json="$(docker buildx imagetools inspect --format '{{json .Image}}' "${base_ref}")"
+            if jq -e '.os == "linux" and .architecture == "amd64"' <<< "$image_json" >/dev/null; then
+              base_digest="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${base_ref}" | jq -r '.digest // empty')"
+            fi
+          fi
+
+          if [[ -z "$base_digest" ]]; then
+            echo "::error::Failed to resolve linux/amd64 digest for ${base_ref}"
+            exit 1
+          fi
+
+          echo "digest=${base_digest}" >> "${GITHUB_OUTPUT}"
 
       - name: Log in to GHCR
         if: steps.version.outputs.push == 'true'
@@ -145,17 +178,18 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=raw,value=${{ steps.version.outputs.release }},enable=${{ steps.version.outputs.is_tag == 'true' }}
-            type=raw,value=${{ steps.version.outputs.upstream }},enable=${{ steps.version.outputs.is_latest_series == 'true' }}
+            type=raw,value=${{ steps.version.outputs.release }},priority=900,enable=${{ steps.version.outputs.is_tag == 'true' }}
             type=raw,value=latest,enable=${{ steps.version.outputs.is_latest == 'true' }}
             type=ref,event=branch,enable=${{ github.ref == 'refs/heads/main' }}
             type=sha,prefix=sha-
           labels: |
             org.opencontainers.image.title=winwright
             org.opencontainers.image.description=Containerized Windows runtime for automated workloads
-            org.opencontainers.image.base.name=ghcr.io/dockur/windows:${{ steps.version.outputs.upstream }}
+            org.opencontainers.image.base.name=${{ steps.version.outputs.upstream_image }}:${{ steps.version.outputs.upstream_version }}
+            org.opencontainers.image.base.digest=${{ steps.base.outputs.digest }}
 
       - name: Build Docker image
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -165,3 +199,63 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.build.outputs.release }}
+          IS_LATEST: ${{ needs.build.outputs.is_latest }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
+          UPSTREAM_IMAGE: ${{ needs.build.outputs.upstream_image }}
+          UPSTREAM_VERSION: ${{ needs.build.outputs.upstream_version }}
+          BASE_DIGEST: ${{ needs.build.outputs.base_digest }}
+          IMAGE_DIGEST: ${{ needs.build.outputs.image_digest }}
+        run: |
+          if [[ -z "${IMAGE_DIGEST}" ]]; then
+            echo "::error::Missing published image digest from build job"
+            exit 1
+          fi
+
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${GITHUB_REF_NAME} already exists; skipping creation." >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          image_repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          notes="$(cat <<EOF
+          ### Image
+
+          - **Tag**: \`${image_repo}:${RELEASE_VERSION}\`
+          - **Digest**: \`${IMAGE_DIGEST}\`
+          - **Platform**: \`linux/amd64\`
+
+          ### Base Image Dependency
+
+          - **Image**: \`${UPSTREAM_IMAGE}:${UPSTREAM_VERSION}\`
+          - **Digest**: \`${BASE_DIGEST}\`
+          EOF
+          )"
+
+          args=(
+            --repo "${GITHUB_REPOSITORY}"
+            --title "${GITHUB_REF_NAME}"
+            --generate-notes
+            --notes "${notes}"
+          )
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            args+=(--prerelease)
+          elif [[ "${IS_LATEST}" == "true" ]]; then
+            args+=(--latest)
+          else
+            args+=(--latest=false)
+          fi
+
+          release_url="$(gh release create "${GITHUB_REF_NAME}" "${args[@]}")"
+          echo "Created release: ${release_url}" >> "${GITHUB_STEP_SUMMARY}"

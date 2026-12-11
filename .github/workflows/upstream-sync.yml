@@ -170,12 +170,8 @@ jobs:
           - Verified \`${UPSTREAM_IMAGE}:${TARGET_VERSION}\` publishes a \`linux/amd64\` image.
           - Ran \`shellcheck\` and \`docker buildx build --platform linux/amd64 .\` in the sync workflow.
 
-          ### Release after merge
-          \`\`\`bash
-          git checkout main && git pull
-          git tag v${TARGET_VERSION}-1
-          git push origin v${TARGET_VERSION}-1
-          \`\`\`
+          ### Next step
+          Merge this PR to update the base image on \`main\`, then cut a \`winwright\` SemVer release tag (for example, \`v0.0.2\`) when ready.
           EOF
           )"
 

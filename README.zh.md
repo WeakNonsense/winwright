@@ -18,7 +18,7 @@ ghcr.io/weaknonsense/winwright
 
 - `Dockerfile`：容器镜像定义。
 - `scripts/entrypoint.sh`：容器入口包装脚本。
-- `.github/workflows/build.yml`：脚本校验、发版标签验证及 GHCR 镜像构建与推送。
+- `.github/workflows/build.yml`：脚本校验、SemVer 发版标签验证、GHCR 镜像构建推送及自动创建 GitHub Release。
 - `.github/workflows/upstream-sync.yml`：基础镜像版本的自动检测与手动同步。
 - `docs/`：项目文档（`docs/en/`、`docs/zh/`）。
 
