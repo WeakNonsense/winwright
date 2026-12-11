@@ -207,7 +207,21 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Create GitHub Release
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Generate changelog
+        id: cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --current --strip header
+        env:
+          OUTPUT: RELEASE_NOTES.md
+
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.build.outputs.release }}
@@ -217,19 +231,18 @@ jobs:
           UPSTREAM_VERSION: ${{ needs.build.outputs.upstream_version }}
           BASE_DIGEST: ${{ needs.build.outputs.base_digest }}
           IMAGE_DIGEST: ${{ needs.build.outputs.image_digest }}
+          CHANGELOG_FILE: ${{ steps.cliff.outputs.changelog }}
         run: |
           if [[ -z "${IMAGE_DIGEST}" ]]; then
             echo "::error::Missing published image digest from build job"
             exit 1
           fi
 
-          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            echo "Release ${GITHUB_REF_NAME} already exists; skipping creation." >> "${GITHUB_STEP_SUMMARY}"
-            exit 0
-          fi
-
           image_repo="ghcr.io/${GITHUB_REPOSITORY,,}"
-          notes="$(cat <<EOF
+          notes_file="$(mktemp)"
+          trap 'rm -f "${notes_file}"' EXIT
+
+          cat > "${notes_file}" <<EOF
           ### Image
 
           - **Tag**: \`${image_repo}:${RELEASE_VERSION}\`
@@ -241,13 +254,29 @@ jobs:
           - **Image**: \`${UPSTREAM_IMAGE}:${UPSTREAM_VERSION}\`
           - **Digest**: \`${BASE_DIGEST}\`
           EOF
-          )"
+
+          if [[ -n "${CHANGELOG_FILE}" && -s "${CHANGELOG_FILE}" ]]; then
+            printf '\n' >> "${notes_file}"
+            cat "${CHANGELOG_FILE}" >> "${notes_file}"
+          fi
+
+          if existing_body="$(gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --json body --jq '.body // ""' 2>/dev/null)"; then
+            if [[ -n "${existing_body//[[:space:]]/}" ]]; then
+              echo "Release ${GITHUB_REF_NAME} already exists with notes; skipping update." >> "${GITHUB_STEP_SUMMARY}"
+              exit 0
+            fi
+
+            gh release edit "${GITHUB_REF_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --notes-file "${notes_file}"
+            echo "Populated notes for existing empty release ${GITHUB_REF_NAME}." >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
 
           args=(
             --repo "${GITHUB_REPOSITORY}"
             --title "${GITHUB_REF_NAME}"
-            --generate-notes
-            --notes "${notes}"
+            --notes-file "${notes_file}"
           )
           if [[ "${IS_PRERELEASE}" == "true" ]]; then
             args+=(--prerelease)

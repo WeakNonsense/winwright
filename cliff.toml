@@ -1,0 +1,47 @@
+# git-cliff configuration: https://git-cliff.org/docs/configuration
+
+[changelog]
+header = """
+# Changelog\n
+"""
+body = """
+{% for group, commits in commits | group_by(attribute="group") -%}
+### {{ group | striptags | trim | upper_first }}
+
+{% for commit in commits -%}
+- {% if commit.scope %}**({{ commit.scope }})** {% endif %}\
+{% if commit.breaking %}[**breaking**] {% endif %}\
+{{ commit.message | split(pat="\n") | first | trim | upper_first }} ({{ commit.id | truncate(length=7, end="") }})
+{% endfor %}
+{% endfor -%}
+{% if previous.version and version -%}
+**Full Changelog**: https://github.com/WeakNonsense/winwright/compare/{{ previous.version }}...{{ version }}
+{% endif -%}
+"""
+footer = ""
+trim = true
+
+[git]
+conventional_commits = true
+filter_unconventional = false
+split_commits = false
+commit_parsers = [
+  { message = "^chore(\\([^)]+\\))?: bump base image", group = "<!-- 2 -->Base Image Updates" },
+  { message = "^feat", group = "<!-- 0 -->Features" },
+  { message = "^fix", group = "<!-- 1 -->Bug Fixes" },
+  { message = "^perf", group = "<!-- 3 -->Performance" },
+  { message = "^refactor", group = "<!-- 4 -->Refactoring" },
+  { message = "^docs", group = "<!-- 5 -->Documentation" },
+  { message = "^(build|ci)", group = "<!-- 6 -->Build & CI" },
+  { message = "^test", group = "<!-- 7 -->Testing" },
+  { message = "^chore\\(release\\)", skip = true },
+  { message = "^chore", group = "<!-- 8 -->Miscellaneous" },
+  { message = "^Initial commit$", skip = true },
+  { message = ".*", group = "<!-- 9 -->Other Changes" },
+]
+protect_breaking_commits = true
+filter_commits = false
+topo_order = false
+sort_commits = "newest"
+use_branch_tags = true
+tag_pattern = "^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$"

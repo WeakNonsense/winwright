@@ -24,7 +24,7 @@
 
 1. **源码层**：`Dockerfile` 中的 `ARG UPSTREAM_IMAGE` 与 `ARG UPSTREAM_VERSION` 在发版 commit 上精确锁定基础镜像版本。
 2. **OCI 镜像元数据层**：每次 CI 构建自动写入 `org.opencontainers.image.version`、`org.opencontainers.image.base.name` 与 `org.opencontainers.image.base.digest`（`linux/amd64`）。
-3. **GitHub Release**：推送 SemVer 标签构建成功后自动创建 GitHub Release，列出发布的镜像标签与 digest、依赖的基础镜像与 digest 以及自动生成的变更记录。
+3. **GitHub Release**：推送 SemVer 标签构建成功后自动创建 GitHub Release（若已存在空白 Release 则自动补全正文），列出发布的镜像标签与 digest、依赖的基础镜像与 digest，以及由 `git-cliff` 基于 [Conventional Commits](https://www.conventionalcommits.org/) 自动归类生成的变更日志。
 
 ## 基础镜像同步
 

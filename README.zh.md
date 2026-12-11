@@ -17,6 +17,7 @@ ghcr.io/weaknonsense/winwright
 ## 目录结构
 
 - `Dockerfile`：容器镜像定义。
+- `cliff.toml`：变更日志生成配置（`git-cliff`）。
 - `scripts/entrypoint.sh`：容器入口包装脚本。
 - `.github/workflows/build.yml`：脚本校验、SemVer 发版标签验证、GHCR 镜像构建推送及自动创建 GitHub Release。
 - `.github/workflows/upstream-sync.yml`：基础镜像版本的自动检测与手动同步。

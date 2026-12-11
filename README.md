@@ -17,6 +17,7 @@ See [Release & Base Image Sync](docs/en/release.md) for image tag conventions, r
 ## Repository Layout
 
 - `Dockerfile`: Container image definition.
+- `cliff.toml`: Changelog generation configuration (`git-cliff`).
 - `scripts/entrypoint.sh`: Container entrypoint wrapper.
 - `.github/workflows/build.yml`: Lint, SemVer tag validation, GHCR image build/publish, and automated GitHub Releases.
 - `.github/workflows/upstream-sync.yml`: Automated and manual base image version tracking.
