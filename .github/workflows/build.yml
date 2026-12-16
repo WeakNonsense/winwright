@@ -34,10 +34,13 @@ jobs:
       - name: Run shellcheck
         run: |
           shopt -s nullglob
-          files=(scripts/*.sh)
+          files=(scripts/*.sh tests/*.sh)
           if (( ${#files[@]} > 0 )); then
             shellcheck "${files[@]}"
           fi
+
+      - name: Run entrypoint unit tests
+        run: bash tests/entrypoint_test.sh
 
       - name: Validate base image args, release tag, and push target
         env:
