@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Internal paths overridable by unit tests.
+# Internal paths and settings overridable by unit tests.
 _WINWRIGHT_USB_DEV_DIR="${_WINWRIGHT_USB_DEV_DIR:-/dev/bus/usb}"
 _WINWRIGHT_USB_SYS_DIR="${_WINWRIGHT_USB_SYS_DIR:-/sys/bus/usb/devices}"
+_WINWRIGHT_VFIO_DEV_DIR="${_WINWRIGHT_VFIO_DEV_DIR:-/dev/vfio}"
+_WINWRIGHT_PCI_SYS_DIR="${_WINWRIGHT_PCI_SYS_DIR:-/sys/bus/pci/devices}"
+_WINWRIGHT_MEMLOCK_LIMIT_KB="${_WINWRIGHT_MEMLOCK_LIMIT_KB:-}"
+_WINWRIGHT_SKIP_CHARDEV_CHECK="${_WINWRIGHT_SKIP_CHARDEV_CHECK:-0}"
 
 log_info() {
   printf '[winwright] %s\n' "$*"
@@ -169,6 +173,54 @@ parse_usb_device_spec() {
   fi
 
   return 1
+}
+
+parse_pci_device_spec() {
+  local spec
+  spec="$(trim "${1:-}")"
+  if [[ -z "$spec" ]]; then
+    return 1
+  fi
+
+  local bdf_re='^(([0-9a-fA-F]{4}):)?([0-9a-fA-F]{2}):([01][0-9a-fA-F])\.([0-7])$'
+  if [[ "$spec" =~ $bdf_re ]]; then
+    local domain="${BASH_REMATCH[2]:-0000}"
+    local bus="${BASH_REMATCH[3]}"
+    local dev="${BASH_REMATCH[4]}"
+    local fn="${BASH_REMATCH[5]}"
+    printf '%s\n' "$(to_lower "${domain}:${bus}:${dev}.${fn}")"
+    return 0
+  fi
+
+  return 1
+}
+
+_vfio_node_accessible() {
+  local node="$1"
+  if [[ "${_WINWRIGHT_SKIP_CHARDEV_CHECK:-0}" == "1" ]]; then
+    [[ ( -c "$node" || -f "$node" ) && -r "$node" && -w "$node" ]]
+  else
+    [[ -c "$node" && -r "$node" && -w "$node" ]]
+  fi
+}
+
+_read_symlink_basename() {
+  local link_path="$1"
+  if [[ ! -L "$link_path" ]]; then
+    return 1
+  fi
+  local target
+  if ! target="$(readlink -- "$link_path" 2>/dev/null)"; then
+    return 1
+  fi
+  while [[ "$target" != "/" && "$target" == */ ]]; do
+    target="${target%/}"
+  done
+  local base="${target##*/}"
+  if [[ -z "$base" ]]; then
+    return 1
+  fi
+  printf '%s\n' "$base"
 }
 
 init_cow_disk() {
@@ -506,9 +558,267 @@ init_usb_passthrough() {
   return 0
 }
 
+init_pci_passthrough() {
+  local raw_devices="${WINWRIGHT_PCI_DEVICES:-}"
+  if [[ -z "$(trim "$raw_devices")" ]]; then
+    return 0
+  fi
+
+  local specs=()
+  local remaining="$raw_devices"
+  local item trimmed
+  while true; do
+    if [[ "$remaining" == *,* ]]; then
+      item="${remaining%%,*}"
+      remaining="${remaining#*,}"
+    else
+      item="$remaining"
+      remaining=""
+    fi
+
+    trimmed="$(trim "$item")"
+    if [[ -n "$trimmed" ]]; then
+      specs+=("$trimmed")
+    fi
+
+    if [[ -z "$remaining" ]]; then
+      break
+    fi
+  done
+
+  if (( ${#specs[@]} == 0 )); then
+    return 0
+  fi
+
+  local bdfs=()
+  local spec bdf existing
+  for spec in "${specs[@]}"; do
+    if ! bdf="$(parse_pci_device_spec "$spec")"; then
+      log_error "Invalid WINWRIGHT_PCI_DEVICES entry '${spec}'. Expected PCI BDF format 'DDDD:BB:DD.F' or 'BB:DD.F'."
+      return 1
+    fi
+
+    if (( ${#bdfs[@]} > 0 )); then
+      for existing in "${bdfs[@]}"; do
+        if [[ "$existing" == "$bdf" ]]; then
+          log_error "Duplicate WINWRIGHT_PCI_DEVICES entry detected: '${spec}' (${bdf})."
+          return 1
+        fi
+      done
+    fi
+
+    bdfs+=("$bdf")
+  done
+
+  local vfio_dir="${_WINWRIGHT_VFIO_DEV_DIR%/}"
+  local vfio_ctl="${vfio_dir}/vfio"
+  if ! _vfio_node_accessible "$vfio_ctl"; then
+    log_error "VFIO control device '${vfio_ctl}' is missing or not accessible. Pass '--device /dev/vfio/vfio', '--device /dev/vfio/<group>', and '--ulimit memlock=-1:-1' (or Compose equivalents)."
+    return 1
+  fi
+
+  local memlock_override memlock_limit
+  memlock_override="$(trim "${_WINWRIGHT_MEMLOCK_LIMIT_KB:-}")"
+  if [[ -n "$memlock_override" ]]; then
+    memlock_limit="$memlock_override"
+  else
+    memlock_limit="$(trim "$(ulimit -l 2>/dev/null || true)")"
+  fi
+
+  local memlock_lower
+  memlock_lower="$(to_lower "$memlock_limit")"
+  if [[ "$memlock_lower" != "unlimited" ]]; then
+    if [[ "$memlock_limit" =~ ^[0-9]+$ ]]; then
+      local ml_val="${memlock_limit#"${memlock_limit%%[!0]*}"}"
+      if [[ -z "$ml_val" ]]; then
+        ml_val="0"
+      fi
+
+      local ram_size_raw ram_bytes=0
+      ram_size_raw="$(trim "${RAM_SIZE:-4G}")"
+      if [[ -z "$ram_size_raw" ]]; then
+        ram_size_raw="4G"
+      fi
+      # parse_disk_size_bytes() treats bare numbers as GiB (matching disk.sh),
+      # whereas QEMU -m defaults bare numbers to MiB; only convert RAM_SIZE with an explicit unit.
+      if [[ ! "$ram_size_raw" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        if ram_bytes="$(parse_disk_size_bytes "$ram_size_raw")"; then
+          :
+        else
+          ram_bytes=0
+        fi
+      fi
+
+      local memlock_ok=1
+      if (( ${#ml_val} <= 18 )); then
+        if (( ml_val < 65536 )); then
+          memlock_ok=0
+        elif (( ram_bytes > 0 )); then
+          local required_kb=$(( (ram_bytes / 1024) + (ram_bytes % 1024 > 0 ? 1 : 0) ))
+          if (( ml_val < required_kb )); then
+            memlock_ok=0
+          fi
+        fi
+      fi
+
+      if (( memlock_ok == 0 )); then
+        log_error "Locked memory limit (memlock=${memlock_limit} KiB) is insufficient for VFIO DMA mapping (RAM_SIZE=${ram_size_raw}). Configure '--ulimit memlock=-1:-1' (Compose: 'ulimits: { memlock: { soft: -1, hard: -1 } }')."
+        return 1
+      fi
+    elif [[ -n "$memlock_limit" ]]; then
+      log_warn "Unable to parse memlock limit '${memlock_limit}'; skipping memlock size check."
+    else
+      log_warn "Unable to determine memlock limit from 'ulimit -l'; skipping memlock size check."
+    fi
+  fi
+
+  local pci_sys_dir="${_WINWRIGHT_PCI_SYS_DIR%/}"
+  if [[ -d "$pci_sys_dir" ]]; then
+    local dev_dir driver_name group group_node group_devices_dir
+    local peer_path peer_bdf peer_dir peer_class peer_driver
+    local vid did vid_did in_requested
+    local conflicts=()
+    local conflict_list
+
+    for bdf in "${bdfs[@]}"; do
+      dev_dir="${pci_sys_dir}/${bdf}"
+      if [[ ! -d "$dev_dir" ]]; then
+        log_error "PCIe device '${bdf}' not found in sysfs ('${dev_dir}')."
+        return 1
+      fi
+
+      if ! driver_name="$(_read_symlink_basename "${dev_dir}/driver")"; then
+        driver_name="none"
+      fi
+      if [[ "$driver_name" != "vfio-pci" ]]; then
+        log_error "PCIe device '${bdf}' is bound to driver '${driver_name}', expected 'vfio-pci'. Bind the device to 'vfio-pci' on the host before starting the container."
+        return 1
+      fi
+
+      if ! group="$(_read_symlink_basename "${dev_dir}/iommu_group")" || [[ ! "$group" =~ ^[0-9]+$ ]]; then
+        log_error "PCIe device '${bdf}' has no valid IOMMU group in sysfs ('${dev_dir}/iommu_group'). Enable VT-d/AMD-Vi in BIOS and IOMMU in the host kernel."
+        return 1
+      fi
+
+      group_node="${vfio_dir}/${group}"
+      if ! _vfio_node_accessible "$group_node"; then
+        log_error "VFIO IOMMU group device '${group_node}' for PCIe device '${bdf}' is missing or not accessible. Pass '--device /dev/vfio/${group}'."
+        return 1
+      fi
+
+      group_devices_dir="${dev_dir}/iommu_group/devices"
+      if [[ -d "$group_devices_dir" && -r "$group_devices_dir" && -x "$group_devices_dir" ]]; then
+        conflicts=()
+        for peer_path in "${group_devices_dir}"/*; do
+          [[ -e "$peer_path" || -L "$peer_path" ]] || continue
+          peer_bdf="$(to_lower "${peer_path##*/}")"
+
+          in_requested=0
+          for existing in "${bdfs[@]}"; do
+            if [[ "$existing" == "$peer_bdf" ]]; then
+              in_requested=1
+              break
+            fi
+          done
+          if (( in_requested == 1 )); then
+            continue
+          fi
+
+          peer_dir="$peer_path"
+          if [[ ! -d "$peer_dir" && -d "${pci_sys_dir}/${peer_bdf}" ]]; then
+            peer_dir="${pci_sys_dir}/${peer_bdf}"
+          fi
+
+          peer_class=""
+          if [[ -r "${peer_dir}/class" ]]; then
+            read -r peer_class <"${peer_dir}/class" 2>/dev/null || true
+            peer_class="$(to_lower "$(trim "$peer_class")")"
+          fi
+          # Skip PCI bridges (Host: 0x0600, PCI-to-PCI: 0x0604, CardBus: 0x0607)
+          # which Linux VFIO exempts from group driver ownership.
+          case "$peer_class" in
+            0x0600* | 0x0604* | 0x0607*)
+              continue
+              ;;
+          esac
+
+          if ! peer_driver="$(_read_symlink_basename "${peer_dir}/driver")"; then
+            peer_driver="none"
+          fi
+          case "$peer_driver" in
+            vfio-pci | pci-stub)
+              ;;
+            none)
+              log_warn "IOMMU group ${group} for PCIe device '${bdf}' contains unbound non-bridge peer '${peer_bdf}' (driver=none); consider binding it to 'vfio-pci' or 'pci-stub' to prevent host driver reprobe."
+              ;;
+            *)
+              conflicts+=("${peer_bdf} (driver=${peer_driver})")
+              ;;
+          esac
+        done
+
+        if (( ${#conflicts[@]} > 0 )); then
+          conflict_list="$(printf '%s, ' "${conflicts[@]}")"
+          conflict_list="${conflict_list%, }"
+          log_error "IOMMU group ${group} for PCIe device '${bdf}' contains non-bridge device(s) bound to host driver(s): ${conflict_list}. Bind them to 'vfio-pci' or 'pci-stub' (or unbind them), or isolate the device in its own IOMMU group."
+          return 1
+        fi
+      fi
+
+      vid=""
+      did=""
+      vid_did=""
+      if [[ -r "${dev_dir}/vendor" && -r "${dev_dir}/device" ]]; then
+        if { read -r vid <"${dev_dir}/vendor" && read -r did <"${dev_dir}/device"; } 2>/dev/null; then
+          vid="$(trim "$vid")"
+          did="$(trim "$did")"
+          if [[ -n "$vid" && -n "$did" ]]; then
+            vid_did=" (${vid}:${did})"
+          fi
+        fi
+      fi
+      log_info "PCIe VFIO device '${bdf}'${vid_did} verified (driver=vfio-pci, iommu_group=${group})."
+    done
+  else
+    log_warn "PCI sysfs directory '${pci_sys_dir}' not found; skipping per-device driver and IOMMU group checks."
+    local found_group=0
+    local entry name
+    for entry in "${vfio_dir}"/*; do
+      [[ -e "$entry" ]] || continue
+      name="${entry##*/}"
+      if [[ "$name" =~ ^[0-9]+$ ]] && _vfio_node_accessible "$entry"; then
+        found_group=1
+        break
+      fi
+    done
+    if (( found_group == 0 )); then
+      log_error "No accessible VFIO IOMMU group device found under '${vfio_dir}'. Pass '--device /dev/vfio/<group>'."
+      return 1
+    fi
+  fi
+
+  local appended="${ARGUMENTS:-}"
+  local idx=0
+  local arg
+  for bdf in "${bdfs[@]}"; do
+    arg="-device vfio-pci,host=${bdf},id=winwright-pci-${idx}"
+    if [[ -n "$appended" ]]; then
+      appended+=" ${arg}"
+    else
+      appended="${arg}"
+    fi
+    idx=$(( idx + 1 ))
+  done
+
+  export ARGUMENTS="$appended"
+  log_info "Configured ${#bdfs[@]} PCIe VFIO passthrough device(s)."
+  return 0
+}
+
 main() {
   init_cow_disk
   init_usb_passthrough
+  init_pci_passthrough
   exec /run/entry.sh "$@"
 }
 

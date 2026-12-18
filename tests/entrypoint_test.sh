@@ -156,16 +156,20 @@ setup_template_dir() {
 
 test_default_noop() {
   local dir="$1"
-  unset WINWRIGHT_BASE_DISK WINWRIGHT_BASE_STATE_DIR WINWRIGHT_EPHEMERAL WINWRIGHT_USB_DEVICES
+  unset WINWRIGHT_BASE_DISK WINWRIGHT_BASE_STATE_DIR WINWRIGHT_EPHEMERAL WINWRIGHT_USB_DEVICES WINWRIGHT_PCI_DEVICES
   export STORAGE="${dir}/storage"
   export ARGUMENTS="-snapshot"
   export DISK_FMT="raw"
   export DISK_SIZE="64G"
   export USB="N"
   _WINWRIGHT_USB_DEV_DIR="${dir}/nonexistent-usb"
+  _WINWRIGHT_VFIO_DEV_DIR="${dir}/nonexistent-vfio"
+  _WINWRIGHT_PCI_SYS_DIR="${dir}/nonexistent-pci"
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="64"
 
   init_cow_disk
   init_usb_passthrough
+  init_pci_passthrough
 
   assert_eq "-snapshot" "$ARGUMENTS" "ARGUMENTS modified"
   assert_eq "raw" "$DISK_FMT" "DISK_FMT modified"
@@ -315,6 +319,431 @@ test_usb_passthrough_rejects_missing_dev_bus_usb() {
     fail "expected missing /dev/bus/usb to fail"
   fi
   assert_contains "$err" "c 189:* rmw"
+}
+
+# --- PCIe (VFIO) parsing & passthrough tests ---
+
+setup_mock_vfio_env() {
+  local dir="$1"
+  mkdir -p -- "${dir}/vfio" "${dir}/pci" "${dir}/drivers" "${dir}/iommu_groups"
+  : > "${dir}/vfio/vfio"
+  _WINWRIGHT_VFIO_DEV_DIR="${dir}/vfio"
+  _WINWRIGHT_PCI_SYS_DIR="${dir}/pci"
+  _WINWRIGHT_SKIP_CHARDEV_CHECK="1"
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="unlimited"
+}
+
+add_mock_pci_device() {
+  local dir="$1"
+  local bdf="$2"
+  local driver="$3"
+  local group="$4"
+  local class="${5:-0x020000}"
+  local vendor="${6:-0x1234}"
+  local device="${7:-0x5678}"
+  local create_vfio_group="${8:-1}"
+
+  local dev_dir="${dir}/pci/${bdf}"
+  mkdir -p -- "$dev_dir"
+  printf '%s\n' "$class" > "${dev_dir}/class"
+  printf '%s\n' "$vendor" > "${dev_dir}/vendor"
+  printf '%s\n' "$device" > "${dev_dir}/device"
+
+  if [[ "$driver" != "none" ]]; then
+    mkdir -p -- "${dir}/drivers/${driver}"
+    ln -s "${dir}/drivers/${driver}" "${dev_dir}/driver"
+  fi
+
+  if [[ "$group" != "none" ]]; then
+    mkdir -p -- "${dir}/iommu_groups/${group}/devices"
+    ln -s "${dir}/iommu_groups/${group}" "${dev_dir}/iommu_group"
+    ln -s "$dev_dir" "${dir}/iommu_groups/${group}/devices/${bdf}"
+    if [[ "$create_vfio_group" == "1" ]]; then
+      : > "${dir}/vfio/${group}"
+    fi
+  fi
+}
+
+test_pci_parse_valid() {
+  assert_eq "0000:02:00.0" "$(parse_pci_device_spec "0000:02:00.0")"
+  assert_eq "0000:02:00.1" "$(parse_pci_device_spec "02:00.1")"
+  assert_eq "0000:0a:0b.7" "$(parse_pci_device_spec "  0000:0A:0B.7  ")"
+  assert_eq "0000:ff:1f.0" "$(parse_pci_device_spec "FF:1F.0")"
+  assert_eq "0001:ab:1d.3" "$(parse_pci_device_spec "0001:AB:1D.3")"
+}
+
+test_pci_parse_invalid() {
+  local bad_specs=(
+    ""
+    "02:00"
+    "02:00.8"
+    "0000:02:20.0"
+    "0000:02:ff.0"
+    "0000:02:00.a"
+    "000:02:00.0"
+    "00000:02:00.0"
+    "0000:2:00.0"
+    "0000:02:0.0"
+    "0000:02:00.00"
+    "0000:zz:00.0"
+    "0000:02:00.0,multifunction=on"
+    "pci:0000:02:00.0"
+    "0000:02:00.0 extra"
+  )
+  local spec
+  for spec in "${bad_specs[@]}"; do
+    if parse_pci_device_spec "$spec" >/dev/null 2>&1; then
+      fail "expected invalid PCI BDF to fail: '${spec}'"
+    fi
+  done
+}
+
+test_pci_passthrough_single_and_multi() {
+  local dir="$1"
+  setup_mock_vfio_env "$dir"
+  add_mock_pci_device "$dir" "0000:02:00.0" "vfio-pci" "10" "0x020000" "0x1234" "0x5678"
+  add_mock_pci_device "$dir" "0000:03:00.1" "vfio-pci" "11" "0x020000" "0x1234" "0x5679"
+  add_mock_pci_device "$dir" "0000:0a:00.0" "vfio-pci" "12" "0x020000" "0x1234" "0x567a"
+
+  export ARGUMENTS="-snapshot -device usb-host,hostbus=1,hostport=2"
+  export WINWRIGHT_PCI_DEVICES=" 0000:02:00.0 , , 03:00.1 , 0000:0A:00.0 , "
+
+  local out_file="${dir}/out"
+  init_pci_passthrough >"$out_file"
+
+  assert_eq \
+    "-snapshot -device usb-host,hostbus=1,hostport=2 -device vfio-pci,host=0000:02:00.0,id=winwright-pci-0 -device vfio-pci,host=0000:03:00.1,id=winwright-pci-1 -device vfio-pci,host=0000:0a:00.0,id=winwright-pci-2" \
+    "$ARGUMENTS" \
+    "ARGUMENTS mismatch for multi PCIe devices"
+  assert_contains "$(<"$out_file")" "0000:02:00.0"
+  assert_contains "$(<"$out_file")" "(0x1234:0x5678)"
+  assert_contains "$(<"$out_file")" "iommu_group=10"
+  assert_contains "$(<"$out_file")" "Configured 3 PCIe VFIO passthrough device(s)."
+
+  export ARGUMENTS=""
+  export WINWRIGHT_PCI_DEVICES="02:00.0"
+  init_pci_passthrough >/dev/null
+  assert_eq "-device vfio-pci,host=0000:02:00.0,id=winwright-pci-0" "$ARGUMENTS" "should not add leading space when ARGUMENTS is empty"
+}
+
+test_pci_passthrough_empty_items_noop() {
+  local dir="$1"
+  _WINWRIGHT_VFIO_DEV_DIR="${dir}/missing-vfio"
+  _WINWRIGHT_PCI_SYS_DIR="${dir}/missing-pci"
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="64"
+  export ARGUMENTS="-snapshot"
+  export WINWRIGHT_PCI_DEVICES=" , , "
+
+  init_pci_passthrough
+  assert_eq "-snapshot" "$ARGUMENTS" "ARGUMENTS should remain unchanged for empty items"
+}
+
+test_pci_passthrough_invalid_and_duplicates() {
+  local dir="$1"
+  setup_mock_vfio_env "$dir"
+  add_mock_pci_device "$dir" "0000:02:00.0" "vfio-pci" "10"
+
+  local err
+  export ARGUMENTS="-snapshot"
+  export WINWRIGHT_PCI_DEVICES="0000:02:00.0,bad-bdf"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected invalid PCI BDF to fail"
+  fi
+  assert_contains "$err" "Invalid WINWRIGHT_PCI_DEVICES"
+  assert_eq "-snapshot" "$ARGUMENTS" "ARGUMENTS should not be mutated on invalid entry"
+
+  export WINWRIGHT_PCI_DEVICES="02:00.0, 0000:02:00.0"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected normalized duplicate PCI BDF to fail"
+  fi
+  assert_contains "$err" "Duplicate"
+  assert_eq "-snapshot" "$ARGUMENTS" "ARGUMENTS should not be mutated on duplicate entry"
+
+  export WINWRIGHT_PCI_DEVICES="0000:0a:00.0, 0000:0A:00.0"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected case-insensitive duplicate PCI BDF to fail"
+  fi
+  assert_contains "$err" "Duplicate"
+}
+
+test_pci_passthrough_vfio_ctl_checks() {
+  local dir="$1"
+  setup_mock_vfio_env "$dir"
+  add_mock_pci_device "$dir" "0000:02:00.0" "vfio-pci" "10"
+  rm -f -- "${dir}/vfio/vfio"
+
+  export WINWRIGHT_PCI_DEVICES="0000:02:00.0"
+  local err
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected missing /dev/vfio/vfio to fail"
+  fi
+  assert_contains "$err" "--device /dev/vfio/vfio"
+  assert_contains "$err" "--ulimit memlock=-1:-1"
+
+  # Regular file must be rejected when chardev check is active (default container mode).
+  : > "${dir}/vfio/vfio"
+  _WINWRIGHT_SKIP_CHARDEV_CHECK="0"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected non-chardev /dev/vfio/vfio to fail when chardev check is enabled"
+  fi
+  assert_contains "$err" "--device /dev/vfio/vfio"
+
+  # Real chardev for /dev/vfio/vfio (/dev/null symlink), regular file for /dev/vfio/10 must fail.
+  ln -sf /dev/null "${dir}/vfio/vfio"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected non-chardev /dev/vfio/10 to fail when chardev check is enabled"
+  fi
+  assert_contains "$err" "--device /dev/vfio/10"
+}
+
+test_pci_passthrough_memlock_checks() {
+  local dir="$1"
+  setup_mock_vfio_env "$dir"
+  add_mock_pci_device "$dir" "0000:02:00.0" "vfio-pci" "10"
+  export WINWRIGHT_PCI_DEVICES="0000:02:00.0"
+
+  local err
+  # 8192 KiB vs 8G RAM_SIZE must fail.
+  export RAM_SIZE="8G"
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="8192"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected memlock=8192 KiB with RAM_SIZE=8G to fail"
+  fi
+  assert_contains "$err" "--ulimit memlock=-1:-1"
+
+  # Zero / all-zeros must fail.
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="0000"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected memlock=0000 to fail"
+  fi
+  assert_contains "$err" "insufficient"
+
+  # 4G memlock vs 8G RAM_SIZE must fail.
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="4194304"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected memlock=4G with RAM_SIZE=8G to fail"
+  fi
+  assert_contains "$err" "memlock=4194304"
+
+  # Below 65536 KiB floor must fail even with small RAM_SIZE.
+  export RAM_SIZE="16M"
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="32768"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected memlock < 65536 KiB to fail"
+  fi
+  assert_contains "$err" "insufficient"
+
+  # Default RAM_SIZE (4G when unset) vs 2G memlock must fail, 4G must pass.
+  unset RAM_SIZE
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="2097152"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected memlock=2G with default RAM_SIZE=4G to fail"
+  fi
+  assert_contains "$err" "RAM_SIZE=4G"
+
+  export ARGUMENTS=""
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="4194304"
+  init_pci_passthrough >/dev/null
+  assert_eq "-device vfio-pci,host=0000:02:00.0,id=winwright-pci-0" "$ARGUMENTS"
+
+  # Fractional RAM_SIZE (1.5G = 1572864 KiB).
+  export RAM_SIZE="1.5G"
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="1048576"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected memlock=1G with RAM_SIZE=1.5G to fail"
+  fi
+  export ARGUMENTS=""
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="1572864"
+  init_pci_passthrough >/dev/null
+  assert_eq "-device vfio-pci,host=0000:02:00.0,id=winwright-pci-0" "$ARGUMENTS"
+
+  # Bare numeric RAM_SIZE (e.g. 4096) should not be misinterpreted as 4096 GiB.
+  export RAM_SIZE="4096"
+  export ARGUMENTS=""
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="8388608"
+  init_pci_passthrough >/dev/null
+  assert_eq "-device vfio-pci,host=0000:02:00.0,id=winwright-pci-0" "$ARGUMENTS"
+
+  # Non-size RAM_SIZE string still enforces the 65536 KiB floor and passes above it.
+  export RAM_SIZE="max"
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="32768"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected memlock < 65536 KiB with RAM_SIZE=max to fail"
+  fi
+  export ARGUMENTS=""
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="131072"
+  init_pci_passthrough >/dev/null
+  assert_eq "-device vfio-pci,host=0000:02:00.0,id=winwright-pci-0" "$ARGUMENTS"
+
+  # Exact RAM_SIZE match and leading-zero base-10 safety.
+  export RAM_SIZE="8G"
+  export ARGUMENTS=""
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="08388608"
+  init_pci_passthrough >/dev/null
+  assert_eq "-device vfio-pci,host=0000:02:00.0,id=winwright-pci-0" "$ARGUMENTS"
+
+  # 19-digit huge value should pass without int64 overflow.
+  export ARGUMENTS=""
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="9999999999999999999"
+  init_pci_passthrough >/dev/null
+  assert_eq "-device vfio-pci,host=0000:02:00.0,id=winwright-pci-0" "$ARGUMENTS"
+
+  # Case-insensitive unlimited always passes.
+  export RAM_SIZE="16G"
+  export ARGUMENTS=""
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="UNLIMITED"
+  init_pci_passthrough >/dev/null
+  assert_eq "-device vfio-pci,host=0000:02:00.0,id=winwright-pci-0" "$ARGUMENTS"
+
+  # Unparseable memlock value logs warning and skips size check.
+  export ARGUMENTS=""
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="unknown-val"
+  local warn_file="${dir}/ml-warn"
+  init_pci_passthrough >/dev/null 2>"$warn_file"
+  assert_contains "$(<"$warn_file")" "Unable to parse memlock limit"
+}
+
+test_pci_passthrough_sysfs_device_and_driver_checks() {
+  local dir="$1"
+  setup_mock_vfio_env "$dir"
+  export WINWRIGHT_PCI_DEVICES="0000:02:00.0"
+
+  local err
+  # Missing device directory in sysfs.
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected missing PCI sysfs device to fail"
+  fi
+  assert_contains "$err" "not found in sysfs"
+
+  # Device bound to non-vfio-pci driver.
+  add_mock_pci_device "$dir" "0000:02:00.0" "e1000e" "10"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected device bound to e1000e to fail"
+  fi
+  assert_contains "$err" "e1000e"
+  assert_contains "$err" "vfio-pci"
+
+  # Device with no driver bound.
+  rm -rf -- "${dir}/pci/0000:02:00.0"
+  add_mock_pci_device "$dir" "0000:02:00.0" "none" "10"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected unbound device to fail"
+  fi
+  assert_contains "$err" "driver 'none'"
+
+  # Device missing iommu_group symlink.
+  rm -rf -- "${dir}/pci/0000:02:00.0"
+  add_mock_pci_device "$dir" "0000:02:00.0" "vfio-pci" "none"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected missing iommu_group to fail"
+  fi
+  assert_contains "$err" "IOMMU"
+
+  # Device with non-numeric iommu_group symlink target must fail.
+  ln -s "${dir}/iommu_groups/invalid-group" "${dir}/pci/0000:02:00.0/iommu_group"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected non-numeric iommu_group to fail"
+  fi
+  assert_contains "$err" "IOMMU"
+
+  # Device with valid iommu_group but missing /dev/vfio/<group>.
+  rm -rf -- "${dir}/pci/0000:02:00.0"
+  add_mock_pci_device "$dir" "0000:02:00.0" "vfio-pci" "15" "0x020000" "0x1234" "0x5678" "0"
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected missing /dev/vfio/15 to fail"
+  fi
+  assert_contains "$err" "--device /dev/vfio/15"
+}
+
+test_pci_passthrough_iommu_group_isolation() {
+  local dir="$1"
+  setup_mock_vfio_env "$dir"
+  add_mock_pci_device "$dir" "0000:02:00.0" "vfio-pci" "10" "0x020000"
+  # Host Bridge (0x0600), PCI-to-PCI bridge (0x0604), and CardBus bridge (0x0607) should be ignored.
+  add_mock_pci_device "$dir" "0000:00:01.0" "none" "10" "0x060000"
+  add_mock_pci_device "$dir" "0000:00:1c.0" "pcieport" "10" "0x060400"
+  add_mock_pci_device "$dir" "0000:00:1e.0" "yenta_cardbus" "10" "0x060700"
+  # Another non-bridge device already bound to vfio-pci or pci-stub should be allowed.
+  add_mock_pci_device "$dir" "0000:02:00.1" "vfio-pci" "10" "0x020000"
+  add_mock_pci_device "$dir" "0000:02:00.2" "pci-stub" "10" "0x020000"
+
+  export ARGUMENTS=""
+  export WINWRIGHT_PCI_DEVICES="0000:02:00.0"
+  init_pci_passthrough >/dev/null
+  assert_eq "-device vfio-pci,host=0000:02:00.0,id=winwright-pci-0" "$ARGUMENTS"
+
+  # Passing both functions in the same group is allowed.
+  export ARGUMENTS=""
+  export WINWRIGHT_PCI_DEVICES="0000:02:00.0,0000:02:00.1"
+  init_pci_passthrough >/dev/null
+  assert_eq \
+    "-device vfio-pci,host=0000:02:00.0,id=winwright-pci-0 -device vfio-pci,host=0000:02:00.1,id=winwright-pci-1" \
+    "$ARGUMENTS"
+
+  # Unbound non-bridge peer device (driver=none) is allowed by VFIO with a warning.
+  add_mock_pci_device "$dir" "0000:00:1f.5" "none" "10" "0x0c0500"
+  export ARGUMENTS=""
+  export WINWRIGHT_PCI_DEVICES="0000:02:00.0"
+  local warn_file="${dir}/unbound-warn"
+  init_pci_passthrough >/dev/null 2>"$warn_file"
+  assert_eq "-device vfio-pci,host=0000:02:00.0,id=winwright-pci-0" "$ARGUMENTS"
+  assert_contains "$(<"$warn_file")" "0000:00:1f.5"
+  assert_contains "$(<"$warn_file")" "driver=none"
+
+  # Adding an unrelated non-bridge device bound to a host driver must fail.
+  add_mock_pci_device "$dir" "0000:00:1f.4" "i801_smbus" "10" "0x0c0500"
+  local err
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected conflicting non-bridge device in IOMMU group to fail"
+  fi
+  assert_contains "$err" "0000:00:1f.4"
+  assert_contains "$err" "i801_smbus"
+}
+
+test_usb_and_pci_passthrough_combined() {
+  local dir="$1"
+  mkdir -p -- "${dir}/usb" "${dir}/usb-sys/1-2"
+  _WINWRIGHT_USB_DEV_DIR="${dir}/usb"
+  _WINWRIGHT_USB_SYS_DIR="${dir}/usb-sys"
+  setup_mock_vfio_env "$dir"
+  add_mock_pci_device "$dir" "0000:02:00.0" "vfio-pci" "10"
+
+  unset USB
+  export ARGUMENTS="-snapshot"
+  export WINWRIGHT_USB_DEVICES="port:1-2"
+  export WINWRIGHT_PCI_DEVICES="02:00.0"
+
+  init_usb_passthrough >/dev/null 2>&1
+  init_pci_passthrough >/dev/null 2>&1
+
+  assert_eq \
+    "-snapshot -device usb-host,hostbus=1,hostport=2 -device vfio-pci,host=0000:02:00.0,id=winwright-pci-0" \
+    "$ARGUMENTS" \
+    "combined USB + PCI ARGUMENTS mismatch"
+}
+
+test_pci_passthrough_missing_sysfs_fallback() {
+  local dir="$1"
+  mkdir -p -- "${dir}/vfio"
+  : > "${dir}/vfio/vfio"
+  _WINWRIGHT_VFIO_DEV_DIR="${dir}/vfio"
+  _WINWRIGHT_PCI_SYS_DIR="${dir}/missing-pci-sysfs"
+  _WINWRIGHT_SKIP_CHARDEV_CHECK="1"
+  _WINWRIGHT_MEMLOCK_LIMIT_KB="unlimited"
+  export WINWRIGHT_PCI_DEVICES="0000:02:00.0"
+
+  local err
+  if err="$(init_pci_passthrough 2>&1)"; then
+    fail "expected missing numeric VFIO group node to fail when sysfs is unavailable"
+  fi
+  assert_contains "$err" "--device /dev/vfio/<group>"
+
+  : > "${dir}/vfio/10"
+  export ARGUMENTS=""
+  local err_file="${dir}/warn"
+  init_pci_passthrough >/dev/null 2>"$err_file"
+  assert_eq "-device vfio-pci,host=0000:02:00.0,id=winwright-pci-0" "$ARGUMENTS"
+  assert_contains "$(<"$err_file")" "skipping per-device driver and IOMMU group checks"
 }
 
 # --- CoW disk tests ---
@@ -754,6 +1183,17 @@ run_test "usb_passthrough_empty_items_noop" test_usb_passthrough_empty_items_noo
 run_test "usb_passthrough_rejects_duplicates" test_usb_passthrough_rejects_duplicates
 run_test "usb_passthrough_rejects_usb_disabled" test_usb_passthrough_rejects_usb_disabled
 run_test "usb_passthrough_rejects_missing_dev_bus_usb" test_usb_passthrough_rejects_missing_dev_bus_usb
+run_test "pci_parse_valid" test_pci_parse_valid
+run_test "pci_parse_invalid" test_pci_parse_invalid
+run_test "pci_passthrough_single_and_multi" test_pci_passthrough_single_and_multi
+run_test "pci_passthrough_empty_items_noop" test_pci_passthrough_empty_items_noop
+run_test "pci_passthrough_invalid_and_duplicates" test_pci_passthrough_invalid_and_duplicates
+run_test "pci_passthrough_vfio_ctl_checks" test_pci_passthrough_vfio_ctl_checks
+run_test "pci_passthrough_memlock_checks" test_pci_passthrough_memlock_checks
+run_test "pci_passthrough_sysfs_device_and_driver_checks" test_pci_passthrough_sysfs_device_and_driver_checks
+run_test "pci_passthrough_iommu_group_isolation" test_pci_passthrough_iommu_group_isolation
+run_test "usb_and_pci_passthrough_combined" test_usb_and_pci_passthrough_combined
+run_test "pci_passthrough_missing_sysfs_fallback" test_pci_passthrough_missing_sysfs_fallback
 run_test "cow_ephemeral_without_base_disk_fails" test_cow_ephemeral_without_base_disk_fails
 run_test "cow_invalid_ephemeral_value_fails" test_cow_invalid_ephemeral_value_fails
 run_test "cow_relative_and_comma_paths_fail" test_cow_relative_and_comma_paths_fail

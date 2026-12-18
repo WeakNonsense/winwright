@@ -86,6 +86,51 @@ docker run -d \
   ghcr.io/weaknonsense/winwright:latest
 ```
 
+### Declarative PCIe (VFIO) Device Passthrough
+
+Pass dedicated host PCIe devices (such as independent NIC ports or capture cards) through to the Windows guest via VFIO with pre-flight validation, without hand-crafting QEMU `ARGUMENTS`.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `WINWRIGHT_PCI_DEVICES` | *(empty)* | Comma-separated list of PCIe BDF addresses appended to `ARGUMENTS` as `-device vfio-pci,host=<bdf>,id=winwright-pci-<idx>`. |
+
+Supported address formats (leading/trailing whitespace is trimmed; empty entries are ignored; duplicate BDFs are rejected):
+- Full BDF (`DDDD:BB:DD.F`, for example `0000:02:00.0`) or shorthand without domain (`BB:DD.F`, defaulting to `0000:`, for example `02:00.1`), normalized to lowercase `DDDD:BB:DD.F`.
+
+Host prerequisites and container configuration:
+- Enable VT-d / AMD-Vi in BIOS and IOMMU in the host kernel, and bind each target PCIe device to the `vfio-pci` driver on the host (with any non-bridge peer devices sharing its IOMMU group bound to `vfio-pci` / `pci-stub`, or unbound) before starting the container.
+- Map `/dev/vfio/vfio`, each device's `/dev/vfio/<group>` node, and unlock `memlock` for VFIO DMA mapping:
+  - Docker CLI: `--device /dev/vfio/vfio --device /dev/vfio/10 --ulimit memlock=-1:-1`
+  - Docker Compose:
+    ```yaml
+    devices:
+      - /dev/kvm
+      - /dev/vfio/vfio
+      - /dev/vfio/10
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    environment:
+      WINWRIGHT_PCI_DEVICES: "0000:02:00.0"
+    ```
+
+Pre-flight checks fail fast before launching QEMU if `/dev/vfio/vfio` or `/dev/vfio/<group>` is missing, `memlock` is below `RAM_SIZE` (default `4G`), a target device is not bound to `vfio-pci`, IOMMU is disabled, or another non-bridge device in the same IOMMU group is bound to a host driver (other than `vfio-pci` or `pci-stub`).
+
+Example:
+
+```bash
+docker run -d \
+  --device /dev/kvm \
+  --device /dev/vfio/vfio \
+  --device /dev/vfio/10 \
+  --ulimit memlock=-1:-1 \
+  --cap-add NET_ADMIN \
+  -v /path/to/instance-storage:/storage \
+  -e WINWRIGHT_PCI_DEVICES="0000:02:00.0" \
+  ghcr.io/weaknonsense/winwright:latest
+```
+
 ## Repository Layout
 
 - `Dockerfile`: Container image definition.

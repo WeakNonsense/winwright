@@ -86,6 +86,51 @@ docker run -d \
   ghcr.io/weaknonsense/winwright:latest
 ```
 
+### 声明式 PCIe (VFIO) 设备透传
+
+通过环境变量声明宿主机独立 PCIe 设备（如独立物理网卡端口、采集卡等）的 VFIO 透传规则，在启动 QEMU 前完成容器侧预检并安全拼接参数，无需手动编写 `ARGUMENTS`。
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `WINWRIGHT_PCI_DEVICES` | *（空）* | 逗号分隔的 PCIe BDF 地址列表，解析校验后以 `-device vfio-pci,host=<bdf>,id=winwright-pci-<idx>` 追加到 `ARGUMENTS`。 |
+
+支持的地址格式（自动裁剪前后空白、忽略空项、拒绝重复 BDF）：
+- 支持完整 BDF（`DDDD:BB:DD.F`，如 `0000:02:00.0`）及省略 domain 的简写（`BB:DD.F`，默认补全 `0000:`，如 `02:00.1`），统一规范化为小写 `DDDD:BB:DD.F`。
+
+宿主机前置条件与容器权限配置：
+- 在宿主机开启 BIOS VT-d / AMD-Vi 与内核 IOMMU，并提前将目标 PCIe 设备绑定至 `vfio-pci` 驱动（同 IOMMU 组内其他非 PCI 桥设备应绑定至 `vfio-pci` / `pci-stub` 或保持解绑状态）。
+- 向容器映射 `/dev/vfio/vfio`、设备对应的 `/dev/vfio/<group>` 节点，并放开 `memlock` 限制以支持 VFIO DMA 内存锁定：
+  - Docker CLI：`--device /dev/vfio/vfio --device /dev/vfio/10 --ulimit memlock=-1:-1`
+  - Docker Compose：
+    ```yaml
+    devices:
+      - /dev/kvm
+      - /dev/vfio/vfio
+      - /dev/vfio/10
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    environment:
+      WINWRIGHT_PCI_DEVICES: "0000:02:00.0"
+    ```
+
+启动前预检会在拉起 QEMU 前快速失败并提示修复方案：缺失 `/dev/vfio/vfio` 或 `/dev/vfio/<group>`、`memlock` 小于 `RAM_SIZE`（默认 `4G`）、目标设备未绑定 `vfio-pci`、未启用 IOMMU，或同 IOMMU 组内存在绑定了宿主机驱动（非 `vfio-pci` / `pci-stub`）的非桥冲突设备。
+
+示例：
+
+```bash
+docker run -d \
+  --device /dev/kvm \
+  --device /dev/vfio/vfio \
+  --device /dev/vfio/10 \
+  --ulimit memlock=-1:-1 \
+  --cap-add NET_ADMIN \
+  -v /path/to/instance-storage:/storage \
+  -e WINWRIGHT_PCI_DEVICES="0000:02:00.0" \
+  ghcr.io/weaknonsense/winwright:latest
+```
+
 ## 目录结构
 
 - `Dockerfile`：容器镜像定义。
